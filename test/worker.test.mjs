@@ -1,0 +1,162 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { verifySignature, shouldAccept, handleRequest } from "../worker.js";
+
+const SECRET = "test-channel-secret";
+const QUEUE_TOKEN = "test-queue-token";
+
+function sign(body) {
+  return createHmac("sha256", SECRET).update(body).digest("base64");
+}
+
+function mockKV() {
+  const store = new Map();
+  return {
+    store,
+    async put(k, v) { store.set(k, v); },
+    async get(k) { return store.has(k) ? store.get(k) : null; },
+    async delete(k) { store.delete(k); },
+    async list() { return { keys: [...store.keys()].map((name) => ({ name })) }; },
+  };
+}
+
+function mockEnv(kv) {
+  return {
+    QUEUE: kv,
+    LINE_CHANNEL_SECRET: SECRET,
+    LINE_CHANNEL_ACCESS_TOKEN: "test-access-token",
+    QUEUE_TOKEN,
+  };
+}
+
+function textEvent({ sourceType = "user", mentionees = null, id = "m1", text = "明天早上8點提醒我出門" } = {}) {
+  const source = { type: sourceType, userId: "U123" };
+  if (sourceType === "group") source.groupId = "G123";
+  if (sourceType === "room") source.roomId = "R123";
+  const message = { id, type: "text", text };
+  if (mentionees) message.mention = { mentionees };
+  return { type: "message", timestamp: 1797660000000, replyToken: "reply-token-1", source, message };
+}
+
+async function postWebhook(env, events, { signature } = {}) {
+  const body = JSON.stringify({ destination: "Uxxx", events });
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    return new Response("{}", { status: 200 });
+  };
+  const req = new Request("https://worker.example/webhook", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Line-Signature": signature ?? sign(body) },
+    body,
+  });
+  const res = await handleRequest(req, env, fetchImpl);
+  return { res, calls, body: await res.clone().json().catch(() => null) };
+}
+
+test("簽章：正確簽章通過、錯誤簽章拒絕", async () => {
+  const body = JSON.stringify({ events: [] });
+  assert.equal(await verifySignature(SECRET, body, sign(body)), true);
+  assert.equal(await verifySignature(SECRET, body, sign(body + "tamper")), false);
+  assert.equal(await verifySignature(SECRET, body, ""), false);
+  assert.equal(await verifySignature("", body, sign(body)), false);
+});
+
+test("webhook：錯誤簽章回 401 且不存佇列", async () => {
+  const kv = mockKV();
+  const { res } = await postWebhook(mockEnv(kv), [textEvent()], { signature: "bad-signature" });
+  assert.equal(res.status, 401);
+  assert.equal(kv.store.size, 0);
+});
+
+test("mention 過濾：1:1 保留、群組 @自己保留、群組沒@丟棄、@別人丟棄", () => {
+  assert.equal(shouldAccept(textEvent({ sourceType: "user" })), true);
+  assert.equal(shouldAccept(textEvent({ sourceType: "group", mentionees: [{ isSelf: true }] })), true);
+  assert.equal(shouldAccept(textEvent({ sourceType: "group" })), false);
+  assert.equal(shouldAccept(textEvent({ sourceType: "group", mentionees: [{ isSelf: false }] })), false);
+  assert.equal(shouldAccept(textEvent({ sourceType: "room", mentionees: [{ isSelf: true }] })), true);
+  assert.equal(shouldAccept({ type: "follow", source: { type: "user" } }), false);
+  assert.equal(shouldAccept(textEvent({ sourceType: "user" }) && { ...textEvent(), message: { id: "x", type: "image" } }), false);
+});
+
+test("webhook：接受的訊息存 KV 並秒回 reply；沒@的群組訊息不儲存", async () => {
+  const kv = mockKV();
+  const events = [
+    textEvent({ sourceType: "group", mentionees: [{ isSelf: true }], id: "m-accept" }),
+    textEvent({ sourceType: "group", id: "m-drop" }),
+  ];
+  const { res, calls, body } = await postWebhook(mockEnv(kv), events);
+  assert.equal(res.status, 200);
+  assert.equal(body.accepted, 1);
+  assert.equal(kv.store.size, 1);
+  const [stored] = [...kv.store.values()].map(JSON.parse);
+  assert.equal(stored.text, "明天早上8點提醒我出門");
+  assert.equal(stored.groupId, "G123");
+  assert.equal(stored.sourceType, "group");
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /api\.line\.me\/v2\/bot\/message\/reply/);
+  assert.equal(JSON.parse(calls[0].opts.body).messages[0].text, "收到，我先記下來");
+});
+
+test("/queue 與 /ack：需 Bearer；ack 刪除已處理訊息", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  await postWebhook(env, [textEvent({ id: "a" }), textEvent({ id: "b" })]);
+  assert.equal(kv.store.size, 2);
+
+  const noAuth = await handleRequest(new Request("https://w/queue"), env);
+  assert.equal(noAuth.status, 401);
+
+  const auth = { headers: { Authorization: `Bearer ${QUEUE_TOKEN}` } };
+  const listRes = await handleRequest(new Request("https://w/queue", auth), env);
+  const list = await listRes.json();
+  assert.equal(list.count, 2);
+  assert.equal(kv.store.size, 2); // 列出不刪除
+
+  const ackRes = await handleRequest(
+    new Request("https://w/ack", {
+      method: "POST",
+      headers: { ...auth.headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ keys: [list.messages[0].key] }),
+    }),
+    env,
+  );
+  assert.equal((await ackRes.json()).deleted, 1);
+  assert.equal(kv.store.size, 1);
+});
+
+test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    return new Response("{}", { status: 200 });
+  };
+  const noAuth = await handleRequest(
+    new Request("https://w/push", { method: "POST", body: JSON.stringify({ to: "G1", text: "hi" }) }),
+    env, fetchImpl,
+  );
+  assert.equal(noAuth.status, 401);
+  assert.equal(calls.length, 0);
+
+  const res = await handleRequest(
+    new Request("https://w/push", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "G123", text: "時間到了" }),
+    }),
+    env, fetchImpl,
+  );
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /api\.line\.me\/v2\/bot\/message\/push/);
+  assert.equal(JSON.parse(calls[0].opts.body).to, "G123");
+});
+
+test("/health：免授權回 ok，不洩漏設定", async () => {
+  const res = await handleRequest(new Request("https://w/health"), mockEnv(mockKV()));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+});

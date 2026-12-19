@@ -1,0 +1,15 @@
+# LINE 私人管家 Worker
+# 部署走 Workers Builds Git 連動（不要在 Cloudflare 後台貼上程式碼）。
+# KV：不寫 id，首次部署時 Wrangler 自動建立 namespace 並綁定 QUEUE
+# （Cloudflare 官方 automatic provisioning；GitHub 連動部署時 id 只存在後台、不寫回 repo）。
+# 若自動建立失敗，改在後台手動建 KV namespace，再把 id 加回下方 binding 區塊。
+# Secrets 一律在 Cloudflare 後台 Settings → Variables and Secrets 填，不要寫進本檔：
+#   LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN / QUEUE_TOKEN
+
+name = "line-butler"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "QUEUE"
