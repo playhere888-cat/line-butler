@@ -160,3 +160,42 @@ test("/health：免授權回 ok，不洩漏設定", async () => {
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
 });
+
+import { keywordReply, normalizeKeyword } from "../worker.js";
+
+test("關鍵字：精確命中秒回、不進佇列、附快速回覆按鈕", async () => {
+  for (const kw of ["功能", "清單", "額度", "撿漏", "補貨", "提醒", "查詢", "說明"]) {
+    const kv = mockKV();
+    const { res, calls, body } = await postWebhook(mockEnv(kv), [textEvent({ text: kw, id: "kw-" + kw })]);
+    assert.equal(res.status, 200);
+    assert.equal(body.accepted, 1);
+    assert.equal(kv.store.size, 0, kw + " 不應進佇列");
+    assert.equal(calls.length, 1);
+    const msg = JSON.parse(calls[0].opts.body).messages[0];
+    assert.equal(msg.text, keywordReply(kw));
+    assert.equal(msg.quickReply.items.length, 4);
+  }
+});
+
+test("關鍵字：群組 @自己＋關鍵字命中；沒@的關鍵字仍丟棄", async () => {
+  const kv = mockKV();
+  const { calls, body } = await postWebhook(mockEnv(kv), [
+    textEvent({ sourceType: "group", mentionees: [{ isSelf: true }], text: "@大拇哥管家 功能", id: "g1" }),
+    textEvent({ sourceType: "group", text: "功能", id: "g2" }),
+  ]);
+  assert.equal(body.accepted, 1);
+  assert.equal(kv.store.size, 0);
+  assert.equal(calls.length, 1);
+  assert.match(JSON.parse(calls[0].opts.body).messages[0].text, /提醒/);
+});
+
+test("關鍵字：未命中照舊進佇列；正規化去空白與@前綴", async () => {
+  assert.equal(normalizeKeyword("  功能  "), "功能");
+  assert.equal(normalizeKeyword("@大拇哥管家 額度"), "額度");
+  assert.equal(keywordReply("功能介紹"), null);
+  const kv = mockKV();
+  const { calls, body } = await postWebhook(mockEnv(kv), [textEvent({ text: "明天提醒我", id: "n1" })]);
+  assert.equal(body.accepted, 1);
+  assert.ok(kv.store.size >= 1);
+  assert.equal(JSON.parse(calls[0].opts.body).messages[0].text, "收到，我先記下來");
+});

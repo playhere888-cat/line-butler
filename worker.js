@@ -73,6 +73,60 @@ export function toQueueRecord(event) {
   };
 }
 
+
+// ---------- 關鍵字即時回覆層 ----------
+// 精確關鍵字用 replyToken 秒回固定內容：不進 KV 佇列、不耗推播額度。
+// 其餘訊息照舊進佇列由 AI 處理。群組仍須 @ 自己才會到這裡（shouldAccept 先過濾）。
+export const KEYWORD_REPLIES = {
+  "功能": "我可以幫你：\n・提醒：打「明天早上8點提醒我出門」\n・查詢：打「查清單」看交代過的事\n・取消：打「取消剛才的提醒」\n・說明：打「說明」看用法\n其他事直接打字交代就好，我會記下來處理。",
+  "說明": "用法很簡單，直接打字交代：\n・「明天早上8點提醒我出門」\n・「查清單」看目前交代的事\n・「取消剛才的提醒」\n關鍵字秒回：功能／清單／額度／撿漏／補貨。群組裡記得 @ 我，沒 @ 的訊息我看不到、也不會存。",
+  "提醒": "要設提醒，直接打時間＋事情，例如「明天早上8點提醒我出門」「下午3點提醒我打電話」。我收到會確認，到點推播提醒你。",
+  "查詢": "想查什麼直接打，例如「查清單」「我交代過什麼」。打「功能」看我能做什麼。",
+  "清單": "查你交代過的提醒和事項，打「查清單」我幫你整理回覆。新增就直接打字交代，例如「明天早上8點提醒我出門」。",
+  "額度": "LINE 推播免費額度每月 200 則（群組以人數乘算），關鍵字秒回和即時回覆不扣額度。實際已用多少我這邊查不到即時數字，打「查額度」我幫你確認。",
+  "撿漏": "二手精品撿漏監測目前在 Telegram／Discord 通知，LINE 這邊還沒開放訂閱，不先承諾。想試用打「撿漏試用」留一句，我記下來，開放時通知你。",
+  "補貨": "SKYLRK 補貨監測目前以 Discord 和聊天通知為主，LINE 補貨推播還沒開放，不先承諾。想收到打「補貨通知」留一句，我記下來，開放時通知你。",
+};
+
+// 快速回覆按鈕：點了送出固定關鍵字（走同一層秒回，不耗推播）
+export const QUICK_REPLY = {
+  items: ["提醒", "清單", "查詢", "說明"].map((label) => ({
+    type: "action",
+    action: { type: "message", label, text: label },
+  })),
+};
+
+// 正規化：去頭尾空白、去掉群組 @ 提及前綴（如「@大拇哥管家 功能」→「功能」）
+export function normalizeKeyword(text) {
+  if (typeof text !== "string") return "";
+  return text.trim().replace(/^@\S+\s*/, "").trim();
+}
+
+export function keywordReply(text) {
+  const key = normalizeKeyword(text);
+  return Object.prototype.hasOwnProperty.call(KEYWORD_REPLIES, key)
+    ? KEYWORD_REPLIES[key]
+    : null;
+}
+
+async function sendReply(fetchImpl, env, replyToken, text, withQuickReply = false) {
+  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return;
+  const message = { type: "text", text };
+  if (withQuickReply) message.quickReply = QUICK_REPLY;
+  try {
+    await fetchImpl(LINE_REPLY_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
+      },
+      body: JSON.stringify({ replyToken, messages: [message] }),
+    });
+  } catch {
+    // 忽略：秒回失敗不影響佇列流程
+  }
+}
+
 // ---------- 授權 ----------
 function isAuthorized(request, env) {
   const header = request.headers.get("Authorization") || "";
@@ -112,29 +166,20 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     let accepted = 0;
     for (const event of events) {
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
+      const kw = keywordReply(event.message.text);
+      if (kw) {
+        // 關鍵字秒回：不進佇列、不耗推播額度
+        await sendReply(fetchImpl, env, event.replyToken, kw, true);
+        accepted++;
+        continue;
+      }
       const key = queueKey(event);
       await env.QUEUE.put(key, JSON.stringify(toQueueRecord(event)), {
         expirationTtl: QUEUE_TTL_SECONDS,
       });
       accepted++;
-      // 秒回（reply 不扣額度）；失敗不影響已存佇列
-      if (event.replyToken && env.LINE_CHANNEL_ACCESS_TOKEN) {
-        try {
-          await fetchImpl(LINE_REPLY_URL, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
-            },
-            body: JSON.stringify({
-              replyToken: event.replyToken,
-              messages: [{ type: "text", text: ACK_TEXT }],
-            }),
-          });
-        } catch {
-          // 忽略：訊息已進佇列，之後由 poller 處理
-        }
-      }
+      // 秒回（reply 不扣額度）＋快速回覆按鈕；失敗不影響已存佇列
+      await sendReply(fetchImpl, env, event.replyToken, ACK_TEXT, true);
     }
     return jsonResponse({ ok: true, accepted });
   }
