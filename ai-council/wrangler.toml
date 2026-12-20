@@ -1,0 +1,22 @@
+# AI 會診機器人 Worker（跟 line-butler 分開的第二個 Worker）
+# 部署走 Workers Builds Git 連動，Root directory 填 ai-council（不要在 Cloudflare 後台貼上程式碼）。
+# Secrets 一律在 Cloudflare 後台 Settings → Variables and Secrets 填，不要寫進本檔：
+#   OPENROUTER_API_KEY / TELEGRAM_BOT_TOKEN / TELEGRAM_WEBHOOK_SECRET / ALLOWED_CHAT_ID
+
+name = "ai-council"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# 一般設定（不是秘密，可以直接改這裡再推上 GitHub）
+# 模型 ID 部署前請到 openrouter.ai/models 確認拼法，拼錯的那家會回「沒有回答：…」，其他家照常。
+[vars]
+ANSWERERS = "chatgpt,gemini"          # 要加 Grok 改成 "chatgpt,gemini,grok"
+MODEL_CHATGPT = "openai/gpt-6-luna"
+MODEL_GEMINI = "google/gemini-2.5-flash-lite"
+MODEL_GROK = "x-ai/grok-4.3"
+MODEL_CLAUDE = "anthropic/claude-haiku-5.5"   # 裁判；要更準改 Sonnet，每題貴約 US$0.011
+ANSWER_MAX_TOKENS = "800"
+JUDGE_MAX_TOKENS = "1000"
+ANSWER_TIMEOUT_MS = "15000"
+JUDGE_TIMEOUT_MS = "12000"
