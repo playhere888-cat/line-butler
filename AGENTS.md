@@ -17,6 +17,10 @@
 ## 驗證
 - 改 Worker 後實測：1:1 訊息進佇列、回覆送達、佇列清空，才算完成。
 
+## AI 會診子專案（2026-12-20）
+- `ai-council/`：獨立的第二個 Worker（Telegram AI 會診機器人），Workers Builds 的 Root directory 填 `ai-council`；跟根目錄的 LINE Worker 分開部署、分開 secrets。
+- 改它跑 `node --test ai-council/test/worker.test.mjs`；秘密（OpenRouter key、bot token、webhook 密碼、chat id）只放 Cloudflare secret。
+
 ## 共通 skills（2026-12-20）
 - `skills/verify-before-claim/SKILL.md`：宣稱完成前附證據，分清備好／推送／上線。
 - `skills/systematic-debugging/SKILL.md`：先找根源附數字，不從查不到推論。
