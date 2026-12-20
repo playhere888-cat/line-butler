@@ -172,8 +172,8 @@ test("關鍵字：精確命中秒回、不進佇列、附快速回覆按鈕", as
     assert.equal(kv.store.size, 0, kw + " 不應進佇列");
     assert.equal(calls.length, 1);
     const msg = JSON.parse(calls[0].opts.body).messages[0];
-    assert.equal(msg.text, keywordReply(kw));
-    assert.equal(msg.quickReply.items.length, 4);
+    if (kw === "清單") { assert.equal(msg.type, "flex"); }
+    else { assert.equal(msg.text, keywordReply(kw)); assert.equal(msg.quickReply.items.length, 4); }
   }
 });
 
@@ -198,4 +198,49 @@ test("關鍵字：未命中照舊進佇列；正規化去空白與@前綴", asyn
   assert.equal(body.accepted, 1);
   assert.ok(kv.store.size >= 1);
   assert.equal(JSON.parse(calls[0].opts.body).messages[0].text, "收到，我先記下來");
+});
+
+import { reminderCard, listCard, parsePostback } from "../worker.js";
+
+test("Flex：提醒卡片含完成/延後 postback 按鈕與 altText fallback", () => {
+  const card = reminderCard({ title: "出門", detail: "早上8點", id: "r1" });
+  assert.equal(card.type, "flex");
+  assert.match(card.altText, /出門/);
+  const btns = card.contents.footer.contents;
+  assert.equal(btns[0].action.data, "action=done&id=r1");
+  assert.equal(btns[1].action.data, "action=snooze&id=r1");
+  assert.equal(parsePostback("action=done&id=r1").action, "done");
+  assert.equal(parsePostback("action=hack&id=r1"), null);
+  assert.equal(parsePostback("garbage"), null);
+  assert.equal(listCard().type, "flex");
+});
+
+test("Flex：清單關鍵字回卡片不進佇列；postback 進佇列＋reply確認；假postback丟棄", async () => {
+  const kv = mockKV();
+  const env = mockEnv(kv);
+  const r1 = await postWebhook(env, [textEvent({ text: "清單", id: "list1" })]);
+  assert.equal(JSON.parse(r1.calls[0].opts.body).messages[0].type, "flex");
+  const pb = { type: "postback", timestamp: 1797660001000, replyToken: "rt-pb",
+    source: { type: "user", userId: "U123" }, postback: { data: "action=snooze&id=r9" } };
+  const fake = { ...pb, postback: { data: "action=hack" } };
+  const r2 = await postWebhook(env, [pb, fake]);
+  assert.equal(r2.body.accepted, 1);
+  const records = [...kv.store.entries()].filter(([k]) => k !== "__pending__").map(([, v]) => JSON.parse(v));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].type, "postback");
+  assert.match(records[0].text, /延後一天/);
+  assert.match(JSON.parse(r2.calls[0].opts.body).messages[0].text, /記下了/);
+});
+
+test("/push：帶 card 送 Flex、格式錯退回純文字", async () => {
+  const env = mockEnv(mockKV());
+  const calls = [];
+  const fetchImpl = async (url, opts) => { calls.push({ url, opts }); return new Response("{}", { status: 200 }); };
+  const mk = (body) => new Request("https://w/push", { method: "POST",
+    headers: { Authorization: `Bearer ${QUEUE_TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body) });
+  await handleRequest(mk({ to: "U1", text: "出門", card: { title: "出門", detail: "8點", id: "r2" } }), env, fetchImpl);
+  assert.equal(JSON.parse(calls[0].opts.body).messages[0].type, "flex");
+  await handleRequest(mk({ to: "U1", text: "出門", card: { nope: 1 } }), env, fetchImpl);
+  assert.equal(JSON.parse(calls[1].opts.body).messages[0].type, "text");
 });

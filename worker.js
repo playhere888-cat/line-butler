@@ -109,6 +109,97 @@ export function keywordReply(text) {
     : null;
 }
 
+
+// ---------- Flex 提醒卡片 ----------
+// 額度區分：reply 卡片（關鍵字/按鈕回覆）不耗推播額度；
+// /push 卡片與純文字推播一樣耗 1 則（群組乘人數），只是版面不同。
+// 按鈕走 postback webhook（不耗推播），動作進 KV 佇列由 AI 處理，
+// Worker 不直接改提醒狀態（提醒資料在 AI/poller 端，Worker 無從得知）。
+export function reminderCard({ title, detail = "", id = "" } = {}) {
+  const safeTitle = String(title || "提醒").slice(0, 60);
+  const safeDetail = String(detail || "").slice(0, 200);
+  const safeId = String(id || "").slice(0, 64);
+  const body = [
+    { type: "text", text: "⏰ " + safeTitle, weight: "bold", size: "lg", wrap: true },
+  ];
+  if (safeDetail) body.push({ type: "text", text: safeDetail, size: "sm", color: "#666666", wrap: true, margin: "md" });
+  return {
+    type: "flex",
+    altText: safeDetail ? `${safeTitle}：${safeDetail}` : safeTitle, // 純文字 fallback（通知列/舊版）
+    contents: {
+      type: "bubble",
+      body: { type: "box", layout: "vertical", contents: body },
+      footer: {
+        type: "box", layout: "horizontal", spacing: "sm",
+        contents: [
+          { type: "button", style: "primary", height: "sm",
+            action: { type: "postback", label: "完成", data: `action=done&id=${encodeURIComponent(safeId)}`, displayText: "完成" } },
+          { type: "button", style: "secondary", height: "sm",
+            action: { type: "postback", label: "延後一天", data: `action=snooze&id=${encodeURIComponent(safeId)}`, displayText: "延後一天" } },
+        ],
+      },
+    },
+  };
+}
+
+// 清單關鍵字卡片（reply，不耗額度）：Worker 沒有清單資料，卡片引導查清單進佇列
+export function listCard() {
+  return {
+    type: "flex",
+    altText: KEYWORD_REPLIES["清單"],
+    contents: {
+      type: "bubble",
+      body: { type: "box", layout: "vertical", contents: [
+        { type: "text", text: "📋 你的清單", weight: "bold", size: "lg" },
+        { type: "text", text: "點下面「查清單」我整理回覆；新增直接打字交代，例如「明天早上8點提醒我出門」。", size: "sm", color: "#666666", wrap: true, margin: "md" },
+      ]},
+      footer: { type: "box", layout: "horizontal", spacing: "sm", contents: [
+        { type: "button", style: "primary", height: "sm", action: { type: "message", label: "查清單", text: "查清單" } },
+        { type: "button", style: "secondary", height: "sm", action: { type: "message", label: "新增提醒", text: "提醒" } },
+      ]},
+    },
+  };
+}
+
+// postback 解析：只認自家格式 action=done|snooze&id=...
+export function parsePostback(data) {
+  if (typeof data !== "string") return null;
+  const params = new URLSearchParams(data);
+  const action = params.get("action");
+  if (action !== "done" && action !== "snooze") return null;
+  return { action, id: (params.get("id") || "").slice(0, 64) };
+}
+
+export function postbackQueueRecord(event, parsed) {
+  const source = event.source || {};
+  const label = parsed.action === "done" ? "完成" : "延後一天";
+  return {
+    type: "postback",
+    action: parsed.action,
+    reminderId: parsed.id || null,
+    // 合成文字讓既有 poller/AI 不用改就能懂
+    text: `【按鈕】${label}提醒${parsed.id ? "（id=" + parsed.id + "）" : ""}`,
+    userId: source.userId || null,
+    groupId: source.groupId || null,
+    roomId: source.roomId || null,
+    sourceType: source.type || null,
+    replyToken: event.replyToken || null,
+    timestamp: event.timestamp || null,
+    messageId: null,
+  };
+}
+
+async function sendReplyMessages(fetchImpl, env, replyToken, messages) {
+  if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return;
+  try {
+    await fetchImpl(LINE_REPLY_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}` },
+      body: JSON.stringify({ replyToken, messages }),
+    });
+  } catch { /* 秒回失敗不影響佇列 */ }
+}
+
 async function sendReply(fetchImpl, env, replyToken, text, withQuickReply = false) {
   if (!replyToken || !env.LINE_CHANNEL_ACCESS_TOKEN) return;
   const message = { type: "text", text };
@@ -165,11 +256,28 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     const events = Array.isArray(payload.events) ? payload.events : [];
     let accepted = 0;
     for (const event of events) {
+      // Flex 按鈕 postback：不耗推播；動作進佇列由 AI 處理，reply 秒回確認（不耗額度）
+      if (event && event.type === "postback") {
+        const parsed = parsePostback(event.postback && event.postback.data);
+        if (!parsed) continue; // 非自家格式丟棄
+        const key = `${event.timestamp || Date.now()}-pb-${parsed.action}-${parsed.id || "noid"}`;
+        await env.QUEUE.put(key, JSON.stringify(postbackQueueRecord(event, parsed)), {
+          expirationTtl: QUEUE_TTL_SECONDS,
+        });
+        accepted++;
+        const label = parsed.action === "done" ? "完成" : "延後一天";
+        await sendReply(fetchImpl, env, event.replyToken, `好，記下了：${label}。我處理完再跟你確認。`, true);
+        continue;
+      }
       if (!shouldAccept(event)) continue; // 沒 @ 的群組訊息：丟棄、不儲存
       const kw = keywordReply(event.message.text);
       if (kw) {
-        // 關鍵字秒回：不進佇列、不耗推播額度
-        await sendReply(fetchImpl, env, event.replyToken, kw, true);
+        // 關鍵字秒回：不進佇列、不耗推播額度；清單改 Flex 卡片（reply 卡片不耗額度）
+        if (normalizeKeyword(event.message.text) === "清單") {
+          await sendReplyMessages(fetchImpl, env, event.replyToken, [listCard()]);
+        } else {
+          await sendReply(fetchImpl, env, event.replyToken, kw, true);
+        }
         accepted++;
         continue;
       }
@@ -229,7 +337,12 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     if (!body.to || !body.text) {
       return jsonResponse({ error: "to and text are required" }, 400);
     }
-    // push 扣 LINE 額度（群組以人數乘算），只用於提醒/確認
+    // push 扣 LINE 額度（群組以人數乘算），只用於提醒/確認。
+    // 帶 card:{title,detail,id} 改送 Flex 卡片（同樣耗 1 則，altText=純文字 fallback）；
+    // card 格式不對就退回純文字，不讓提醒送不出去。
+    const pushMessage = (body.card && typeof body.card === "object" && body.card.title)
+      ? reminderCard({ title: body.card.title, detail: body.card.detail || body.text, id: body.card.id || "" })
+      : { type: "text", text: String(body.text) };
     const res = await fetchImpl(LINE_PUSH_URL, {
       method: "POST",
       headers: {
@@ -238,7 +351,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       },
       body: JSON.stringify({
         to: body.to,
-        messages: [{ type: "text", text: String(body.text) }],
+        messages: [pushMessage],
       }),
     });
     const resultText = await res.text();
