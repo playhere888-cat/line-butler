@@ -13,6 +13,11 @@
 const LINE_REPLY_URL = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push";
 const QUEUE_TTL_SECONDS = 24 * 60 * 60;
+// KV 節流（2026-12-26 修）：舊版每次 /queue 都 list，110 秒 poll＝785 list/日，
+// 逼近免費 list 1,000/日（12/26 00:19 50% 警告主因）。改旗標：有訊息才寫
+// pending，poll 先 get 旗標（read 額度 10 萬/日），沒訊息不 list；
+// ?full=1 每小時強制 list 自我修復（24/日）。
+const PENDING_KEY = "__pending__";
 const ACK_TEXT = "收到，我先記下來";
 
 // ---------- 簽章驗證 ----------
@@ -264,6 +269,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
         await env.QUEUE.put(key, JSON.stringify(postbackQueueRecord(event, parsed)), {
           expirationTtl: QUEUE_TTL_SECONDS,
         });
+        await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
         accepted++;
         const label = parsed.action === "done" ? "完成" : "延後一天";
         await sendReply(fetchImpl, env, event.replyToken, `好，記下了：${label}。我處理完再跟你確認。`, true);
@@ -285,6 +291,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       await env.QUEUE.put(key, JSON.stringify(toQueueRecord(event)), {
         expirationTtl: QUEUE_TTL_SECONDS,
       });
+      await env.QUEUE.put(PENDING_KEY, "1", { expirationTtl: QUEUE_TTL_SECONDS });
       accepted++;
       // 秒回（reply 不扣額度）＋快速回覆按鈕；失敗不影響已存佇列
       await sendReply(fetchImpl, env, event.replyToken, ACK_TEXT, true);
@@ -294,9 +301,14 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
 
   if (path === "/queue" && request.method === "GET") {
     if (!isAuthorized(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+    if (url.searchParams.get("full") !== "1") {
+      const pending = await env.QUEUE.get(PENDING_KEY);
+      if (pending !== "1") return jsonResponse({ ok: true, count: 0, messages: [] });
+    }
     const listed = await env.QUEUE.list();
     const messages = [];
     for (const { name } of listed.keys) {
+      if (name === PENDING_KEY) continue;
       const raw = await env.QUEUE.get(name);
       if (raw == null) continue;
       let record;
@@ -308,6 +320,7 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
       messages.push({ key: name, ...record });
     }
     messages.sort((a, b) => a.key.localeCompare(b.key));
+    if (messages.length === 0) await env.QUEUE.delete(PENDING_KEY);
     return jsonResponse({ ok: true, count: messages.length, messages });
   }
 
@@ -321,8 +334,11 @@ export async function handleRequest(request, env, fetchImpl = fetch) {
     }
     const keys = Array.isArray(body.keys) ? body.keys : [];
     for (const key of keys) {
-      if (typeof key === "string" && key) await env.QUEUE.delete(key);
+      if (typeof key === "string" && key && key !== PENDING_KEY) await env.QUEUE.delete(key);
     }
+    const listed = await env.QUEUE.list();
+    if (!listed.keys.some(({ name }) => name !== PENDING_KEY))
+      await env.QUEUE.delete(PENDING_KEY);
     return jsonResponse({ ok: true, deleted: keys.length });
   }
 

@@ -89,8 +89,8 @@ test("webhook：接受的訊息存 KV 並秒回 reply；沒@的群組訊息不�
   const { res, calls, body } = await postWebhook(mockEnv(kv), events);
   assert.equal(res.status, 200);
   assert.equal(body.accepted, 1);
-  assert.equal(kv.store.size, 1);
-  const [stored] = [...kv.store.values()].map(JSON.parse);
+  assert.equal(kv.store.size, 2); // 訊息 + __pending__ 旗標
+  const [stored] = [...kv.store.entries()].filter(([k]) => k !== '__pending__').map(([, v]) => JSON.parse(v));
   assert.equal(stored.text, "明天早上8點提醒我出門");
   assert.equal(stored.groupId, "G123");
   assert.equal(stored.sourceType, "group");
@@ -103,7 +103,7 @@ test("/queue 與 /ack：需 Bearer；ack 刪除已處理訊息", async () => {
   const kv = mockKV();
   const env = mockEnv(kv);
   await postWebhook(env, [textEvent({ id: "a" }), textEvent({ id: "b" })]);
-  assert.equal(kv.store.size, 2);
+  assert.equal(kv.store.size, 3); // 2 訊息 + 旗標
 
   const noAuth = await handleRequest(new Request("https://w/queue"), env);
   assert.equal(noAuth.status, 401);
@@ -112,7 +112,7 @@ test("/queue 與 /ack：需 Bearer；ack 刪除已處理訊息", async () => {
   const listRes = await handleRequest(new Request("https://w/queue", auth), env);
   const list = await listRes.json();
   assert.equal(list.count, 2);
-  assert.equal(kv.store.size, 2); // 列出不刪除
+  assert.equal(kv.store.size, 3); // 列出不刪除
 
   const ackRes = await handleRequest(
     new Request("https://w/ack", {
@@ -123,7 +123,7 @@ test("/queue 與 /ack：需 Bearer；ack 刪除已處理訊息", async () => {
     env,
   );
   assert.equal((await ackRes.json()).deleted, 1);
-  assert.equal(kv.store.size, 1);
+  assert.equal(kv.store.size, 2); // 剩 1 訊息 + 旗標
 });
 
 test("/push：需 Bearer，呼叫 LINE push API 並回傳結果", async () => {
